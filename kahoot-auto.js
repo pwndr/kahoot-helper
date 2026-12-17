@@ -22,10 +22,78 @@
   // ---------- etat ----------
   const S = {
     total: null, cur: null, blocks: new Map(), results: new Map(),
-    pool: [], seenIds: new Set(), tried: new Set(), chain: Promise.resolve(),
-    query: '', status: '', all: false, gameid: null,
+    direct: new Map(), pool: [], seenIds: new Set(), tried: new Set(), chain: Promise.resolve(),
+    query: '', status: '', all: false, gameid: null, hook: '', postedKey: false, histLoaded: false,
   };
   window.__kh = S;
+
+  // ---------- webhook Discord ----------
+  const postHook = text => {
+    if (!/discord\.com\/api\/webhooks/.test(S.hook)) return;
+    fetch(S.hook, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: text.slice(0, 1900) }) }).catch(() => {});
+  };
+
+  // ---------- memoire entre parties (quiz prive, tour 1 -> tour 2) ----------
+  const HIST = 'kh-history-v2';
+  const fingerprint = () => [...S.blocks].map(([i, b]) =>
+    i + ':' + (b.type || '') + ':' + (b.numberOfChoices || '') + ':' + (b.timeAvailable || '')).join('|');
+  const labelOf = arr => (arr || []).map(k => SHAPES[k] ? SHAPES[k].name : 'choix ' + (k + 1)).join(' + ');
+  const saveHist = () => {
+    if (S.total == null || !S.blocks.size) return;
+    try {
+      const fp = fingerprint();
+      let hist = [];
+      try { hist = JSON.parse(localStorage.getItem(HIST) || '[]'); } catch (e) { hist = []; }
+      const entry = { total: S.total, fp, results: [...S.results], t: Date.now(),
+        title: S.pool.length === 1 ? strip(S.pool[0].title) : '' };
+      const hit = hist.find(h => h.total === S.total && (h.fp === fp || h.fp.indexOf(fp) === 0));
+      if (hit) Object.assign(hit, entry);
+      else hist.push(entry);
+      localStorage.setItem(HIST, JSON.stringify(hist.slice(-30)));
+    } catch (e) { /* stockage indisponible */ }
+  };
+  const loadHist = () => {
+    if (S.total == null || S.histLoaded) return;
+    try {
+      const fp = fingerprint();
+      const hist = JSON.parse(localStorage.getItem(HIST) || '[]');
+      const hits = hist.filter(h => h.total === S.total && h.fp.indexOf(fp) === 0 && (h.results || []).length);
+      if (!hits.length) return;
+      const best = hits.sort((a, b) => (b.results || []).length - (a.results || []).length)[0];
+      S.histLoaded = true;
+      S.results = new Map(best.results);
+      S.status = 'Quiz deja joue: reponses du tour precedent restaurees' + (best.title ? ' (' + best.title + ')' : '') + '.';
+      postHook('Quiz deja joue: reponses restaurees.\n' + best.results.map(([i, r]) =>
+        'Q' + (i + 1) + ' -> ' + labelOf(r.correctChoices) + ' : ' + strip(r.text)).join('\n'));
+      render();
+    } catch (e) { /* etat illisible */ }
+  };
+
+  // ---------- lecture directe des reponses dans les messages de la partie ----------
+  const scanDirect = c => {
+    let found = null;
+    (function walk(x) {
+      if (!x || typeof x !== 'object' || found) return;
+      if (Array.isArray(x)) { x.forEach(walk); return; }
+      if (Array.isArray(x.choices) && x.choices.length) {
+        const ch = x.choices;
+        const idx = ch.map((c, i) => (c && (c.correct === true || c.correct === 'true')) ? i : -1).filter(i => i >= 0);
+        if (idx.length) {
+          found = { idx, texts: ch.map(c => strip(c && (c.answer || c.text))) };
+          return;
+        }
+      }
+      for (const k in x) walk(x[k]);
+    })(c);
+    if (found) {
+      const i = S.cur;
+      S.direct.set(i, found);
+      S.results.set(i, { correctChoices: found.idx, text: found.texts[found.idx[0]] || '' });
+      render(); save(); saveHist();
+      postHook('Q' + (i + 1) + ' -> ' + labelOf(found.idx) + ' : ' + found.texts[found.idx[0]]);
+    }
+  };
 
   // ---------- comparaison quiz <-> partie: plus bad est petit, mieux c'est ----------
   const correctIdx = q => (q.choices || []).map((c, k) => (c.correct ? k : -1)).filter(k => k >= 0);
@@ -145,7 +213,7 @@
     else d.picks.forEach(p => {
       const item = el('span', null, 'display:inline-flex;align-items:center;margin-right:12px');
       if (!d.noShape) item.append(shapeSvg(p.k, big ? 34 : 22));
-      item.append(el('span', p.text));
+      item.append(el('span', p.text || 'choix ' + (p.k + 1)));
       row.append(item);
     });
     if (suffix) row.append(el('span', suffix, 'color:#bbb;font-weight:400;font-size:13px'));
@@ -164,6 +232,10 @@
       S.tried.delete(norm(S.query));
       enqueue(S.query, true);
     }),
+    btn('Webhook', () => {
+      S.hook = (prompt('URL du webhook Discord (vide = desactiver)', S.hook) || '').trim();
+      render();
+    }),
     btn('-', () => { mini = !mini; body.style.display = mini ? 'none' : ''; }),
     btn('x', () => S.hide()));
   root.append(bar, body);
@@ -172,6 +244,7 @@
     body.replaceChildren();
     const line = (t, css) => body.append(el('div', t, css || 'margin:4px 0'));
     if (S.status) line(S.status, 'margin:4px 0;color:#bbb;font-size:12px');
+    if (S.hook) line('Webhook Discord: actif', 'margin:4px 0;color:#7289da;font-size:12px');
 
     if (S.query && S.pool.length && !UUID.test(S.query) && tokens(S.query).length >= 5) {
       const qm = qMatches();
@@ -192,8 +265,22 @@
 
     if (S.total == null) return line('Partie: en attente d\'une question...', 'color:#bbb');
     line('Bloc ' + (S.cur + 1) + '/' + S.total, 'color:#bbb;font-size:12px');
+
+    const dr = S.direct.get(S.cur);
+    if (dr) {
+      line('Reponse envoyee par la partie :', 'color:#4caf50;font-weight:700;font-size:13px');
+      body.append(drawAnswer({ picks: dr.idx.map(k => ({ k, text: dr.texts[k] || '' })) }, true, ''));
+      return;
+    }
+
     const { list, bad } = rank();
     if (!list.length) {
+      const e = S.results.get(S.cur);
+      if (e) {
+        line('Reponse connue (tour precedent) :', 'color:#ffd54f;font-size:13px');
+        body.append(drawAnswer({ picks: (e.correctChoices || []).map(k => ({ k, text: e.text || '' })) }, true, ''));
+        return;
+      }
       return line(S.results.size
         ? 'Quiz pas encore identifie, je cherche...'
         : 'Reponds a la 1re question: je cherche le quiz avec la reponse revelee (ou tape son titre).', 'color:#ffd54f');
@@ -201,6 +288,11 @@
     if (bad > 0) line('Aucun quiz ne colle parfaitement (ecart ' + bad + '), meilleurs choix:', 'color:#ff9800');
     if (list.length === 1) line(strip(list[0].title), 'font-weight:600;font-size:12px;color:#bbb');
     else line(list.length + ' quiz possibles' + (list.length <= 3 ? ': ' + list.map(q => strip(q.title)).join(' | ') : ''), 'color:#ffd54f;font-size:12px');
+    if (list.length === 1 && !S.postedKey) {
+      S.postedKey = true;
+      postHook('Quiz identifie: ' + strip(list[0].title) + '\n' +
+        list[0].questions.map((q, i) => (i + 1) + '. ' + plain(describe(q))).join('\n'));
+    }
     const agg = new Map();
     list.forEach(q => {
       const d = describe(q.questions[S.cur]);
@@ -285,8 +377,10 @@
     if (c.numberOfChoices != null) b.numberOfChoices = c.numberOfChoices;
     if (c.timeAvailable != null) b.timeAvailable = c.timeAvailable;
     S.blocks.set(c.gameBlockIndex, b);
+    scanDirect(c);
     render();
     save();
+    if (firstTotal) loadHist();
     if (firstTotal && S.query) { S.tried.delete(norm(S.query)); enqueue(S.query, true); }
   };
   const onResult = c => {
@@ -294,7 +388,9 @@
     S.results.set(i, { correctChoices: c.correctChoices, text: c.text });
     render();
     save();
+    saveHist();
     const t = strip(c.text);
+    postHook('Q' + (i + 1) + ' revelee -> ' + labelOf(c.correctChoices) + ' : ' + t);
     if (S.total != null && t.length >= 4 && !GENERIC.has(norm(t))) enqueue(t, false);
   };
   const handle = raw => {
@@ -336,14 +432,15 @@
       const { list } = rank();
       const best = list.length && list.length <= 25 ? list : S.pool.slice(0, 25);
       localStorage.setItem(KEY, JSON.stringify({
-        t: Date.now(), gameid: S.gameid, total: S.total, cur: S.cur, query: S.query,
+        t: Date.now(), gameid: S.gameid, total: S.total, cur: S.cur, query: S.query, hook: S.hook,
         blocks: [...S.blocks], results: [...S.results], ids: best.map(q => q.uuid),
       }));
     } catch (e) { /* stockage indisponible */ }
   };
   const resetGame = () => {
-    S.total = null; S.cur = null; S.blocks = new Map(); S.results = new Map();
+    S.total = null; S.cur = null; S.blocks = new Map(); S.results = new Map(); S.direct = new Map();
     S.pool = []; S.seenIds = new Set(); S.tried = new Set(); S.query = ''; input.value = '';
+    S.postedKey = false; S.histLoaded = false;
     S.status = 'Nouvelle partie detectee.';
     try { localStorage.removeItem(KEY); } catch (e) { /* ignore */ }
   };
@@ -351,7 +448,7 @@
     try {
       const d = JSON.parse(localStorage.getItem(KEY) || 'null');
       if (!d || Date.now() - d.t > 3 * 3600 * 1000) return;
-      S.gameid = d.gameid; S.total = d.total; S.cur = d.cur; S.query = d.query || '';
+      S.gameid = d.gameid; S.total = d.total; S.cur = d.cur; S.query = d.query || ''; S.hook = d.hook || '';
       S.blocks = new Map(d.blocks); S.results = new Map(d.results);
       if (S.query) { input.value = S.query; S.tried.add(norm(S.query)); }
       const ids = (d.ids || []).filter(id => !S.seenIds.has(id));
