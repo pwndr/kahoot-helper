@@ -1,4 +1,5 @@
 (() => {
+  if (window.__kh && window.__kh.show) { window.__kh.show(); return; }
   const API = 'https://create.kahoot.it/rest/kahoots/';
   const PAGE = 100, POOL_MAX = 120, PER_QUERY = 25;
   const SHAPES = [
@@ -22,7 +23,7 @@
   const S = {
     total: null, cur: null, blocks: new Map(), results: new Map(),
     pool: [], seenIds: new Set(), tried: new Set(), chain: Promise.resolve(),
-    query: '', status: '', all: false,
+    query: '', status: '', all: false, gameid: null,
   };
   window.__kh = S;
 
@@ -88,11 +89,20 @@
 
   // ---------- UI ----------
   document.getElementById('kh-auto')?.remove();
+  document.getElementById('kh-tab')?.remove();
   const root = document.createElement('div');
   root.id = 'kh-auto';
   root.style.cssText = 'position:fixed;top:6px;left:6px;right:6px;max-height:45vh;overflow:auto;z-index:2147483647;' +
     'background:#111;color:#fff;font:14px -apple-system,sans-serif;padding:8px;border-radius:12px;opacity:.96';
   document.body.appendChild(root);
+  const tab = document.createElement('button');
+  tab.id = 'kh-tab';
+  tab.textContent = 'KH';
+  tab.style.cssText = 'position:fixed;top:6px;right:6px;z-index:2147483647;display:none;padding:6px 10px;border-radius:8px;border:0;background:#46178f;color:#fff;font-size:14px;opacity:.9';
+  document.body.appendChild(tab);
+  S.show = () => { root.style.display = ''; tab.style.display = 'none'; render(); };
+  S.hide = () => { root.style.display = 'none'; tab.style.display = ''; };
+  tab.onclick = () => S.show();
   const NS = 'http://www.w3.org/2000/svg';
   const el = (tag, text, css) => {
     const e = document.createElement(tag);
@@ -155,7 +165,7 @@
       enqueue(S.query, true);
     }),
     btn('-', () => { mini = !mini; body.style.display = mini ? 'none' : ''; }),
-    btn('x', () => root.remove()));
+    btn('x', () => S.hide()));
   root.append(bar, body);
 
   const render = () => {
@@ -209,6 +219,18 @@
   };
 
   // ---------- recherche des quiz candidats (file d'attente) ----------
+  const loadFull = async ids => {
+    let k = 0;
+    const worker = async () => {
+      while (k < ids.length) {
+        const id = ids[k++];
+        try { S.pool.push(await getJSON(API + id)); } catch (e) { /* quiz prive ou illisible */ }
+        S.status = S.pool.length + ' quiz analyses';
+        render();
+      }
+    };
+    await Promise.all([worker(), worker(), worker(), worker()]);
+  };
   const addQuery = async (text, typed) => {
     const m = text.match(UUID);
     if (m) {
@@ -239,18 +261,10 @@
     }
     list = list.slice(0, Math.min(PER_QUERY, POOL_MAX - S.pool.length));
     list.forEach(c => S.seenIds.add(c.uuid));
-    let k = 0;
-    const worker = async () => {
-      while (k < list.length) {
-        const c = list[k++];
-        try { S.pool.push(await getJSON(API + c.uuid)); } catch (e) { /* quiz prive ou illisible */ }
-        S.status = S.pool.length + ' quiz analyses';
-        render();
-      }
-    };
-    await Promise.all([worker(), worker(), worker(), worker()]);
+    await loadFull(list.map(c => c.uuid));
     S.status = S.pool.length + ' quiz analyses';
     render();
+    save();
   };
   const enqueue = (text, typed) => {
     const key = norm(text);
@@ -272,12 +286,14 @@
     if (c.timeAvailable != null) b.timeAvailable = c.timeAvailable;
     S.blocks.set(c.gameBlockIndex, b);
     render();
+    save();
     if (firstTotal && S.query) { S.tried.delete(norm(S.query)); enqueue(S.query, true); }
   };
   const onResult = c => {
     const i = c.pointsData && typeof c.pointsData.lastGameBlockIndex === 'number' ? c.pointsData.lastGameBlockIndex : S.cur;
     S.results.set(i, { correctChoices: c.correctChoices, text: c.text });
     render();
+    save();
     const t = strip(c.text);
     if (S.total != null && t.length >= 4 && !GENERIC.has(norm(t))) enqueue(t, false);
   };
@@ -287,6 +303,11 @@
     try { arr = JSON.parse(raw); } catch (e) { return; }
     (Array.isArray(arr) ? arr : [arr]).forEach(m => {
       if (!m || m.channel !== '/service/player' || !m.data || typeof m.data.content !== 'string') return;
+      const gid = m.data.gameid;
+      if (gid) {
+        if (S.gameid && S.gameid !== gid) resetGame();
+        S.gameid = gid;
+      }
       let c;
       try { c = JSON.parse(m.data.content); } catch (e) { return; }
       if (!c) return;
@@ -308,6 +329,54 @@
   const send = Native.prototype.send;
   Native.prototype.send = function (d) { hook(this); return send.call(this, d); };
 
+  // ---------- memoire: reouverture, rechargement de page, console ----------
+  const KEY = 'kh-state-v1';
+  const save = () => {
+    try {
+      const { list } = rank();
+      const best = list.length && list.length <= 25 ? list : S.pool.slice(0, 25);
+      localStorage.setItem(KEY, JSON.stringify({
+        t: Date.now(), gameid: S.gameid, total: S.total, cur: S.cur, query: S.query,
+        blocks: [...S.blocks], results: [...S.results], ids: best.map(q => q.uuid),
+      }));
+    } catch (e) { /* stockage indisponible */ }
+  };
+  const resetGame = () => {
+    S.total = null; S.cur = null; S.blocks = new Map(); S.results = new Map();
+    S.pool = []; S.seenIds = new Set(); S.tried = new Set(); S.query = ''; input.value = '';
+    S.status = 'Nouvelle partie detectee.';
+    try { localStorage.removeItem(KEY); } catch (e) { /* ignore */ }
+  };
+  const restore = () => {
+    try {
+      const d = JSON.parse(localStorage.getItem(KEY) || 'null');
+      if (!d || Date.now() - d.t > 3 * 3600 * 1000) return;
+      S.gameid = d.gameid; S.total = d.total; S.cur = d.cur; S.query = d.query || '';
+      S.blocks = new Map(d.blocks); S.results = new Map(d.results);
+      if (S.query) { input.value = S.query; S.tried.add(norm(S.query)); }
+      const ids = (d.ids || []).filter(id => !S.seenIds.has(id));
+      ids.forEach(id => S.seenIds.add(id));
+      S.status = 'Etat restaure (' + ids.length + ' quiz a recharger)...';
+      S.chain = S.chain.then(() => loadFull(ids)).then(() => { S.status = S.pool.length + ' quiz analyses'; render(); })
+        .catch(e => { S.status = 'Erreur: ' + e.message; render(); });
+    } catch (e) { /* etat illisible */ }
+  };
+  const plain = d => {
+    if (d.content) return '(diapositive)';
+    if (d.order) return 'ordre: ' + d.order.join(' / ');
+    return d.picks.map(p => (d.noShape || !SHAPES[p.k] ? 'choix ' + (p.k + 1) : SHAPES[p.k].name) + ': ' + p.text).join(' + ');
+  };
+  // Dans la console: __kh.answers() affiche toutes les reponses du meilleur quiz
+  S.answers = () => {
+    const { list } = rank();
+    if (!list.length) return 'Quiz pas encore identifie.';
+    const out = strip(list[0].title) + (list.length > 1 ? ' (+' + (list.length - 1) + ' autres candidats)' : '') + '\n' +
+      list[0].questions.map((q, i) => (i + 1) + '. ' + plain(describe(q))).join('\n');
+    console.log(out);
+    return out;
+  };
+
   S.status = 'Pret. Rien a taper: reponds a la 1re question et le quiz est cherche tout seul.';
+  restore();
   render();
 })();
