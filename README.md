@@ -18,7 +18,9 @@ Colle-le avant d'entrer le PIN si possible.
 
 - La partie n'envoie jamais le titre du quiz au joueur. Le script ne sait donc pas quel quiz est joue au debut.
 - Apres ta premiere reponse, la partie revele le texte de la bonne reponse. Le script cherche des quiz avec ce texte, les compare a la partie (nombre de blocs, types, nombre de choix, temps) et garde le bon.
-- Pour avoir la reponse des la premiere question, tape le titre du quiz (ou 5 mots de la question) dans la case du panneau puis OK.
+- Pour avoir la reponse des la premiere question, donne le quiz au script avant le debut, dans la case du panneau puis OK:
+  - le lien du quiz ou son identifiant (suite `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`): quiz exact, aucune ambiguite;
+  - ou son titre, ou 5 mots de la question: quelques quiz peuvent rester candidats jusqu'a ta premiere reponse.
 
 ## Limites
 

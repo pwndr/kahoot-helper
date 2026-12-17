@@ -7,6 +7,7 @@
     { name: 'rond jaune', color: '#d89e00', kind: 'circle' },
     { name: 'carre vert', color: '#26890c', kind: 'rect' },
   ];
+  const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
   const GENERIC = new Set(['true', 'false', 'vrai', 'faux', 'oui', 'non', 'yes', 'no']);
   const strip = s => String(s == null ? '' : s).replace(/<[^>]*>/g, '').replace(/&nbsp;/g, ' ').trim();
   const norm = s => strip(s).toLowerCase().replace(/\s+/g, ' ');
@@ -143,7 +144,7 @@
 
   const bar = el('div', null, 'display:flex;gap:4px;align-items:center');
   const input = el('input', null, 'flex:1;min-width:0;padding:6px;font-size:16px;border-radius:8px;border:0');
-  input.placeholder = 'Titre du quiz ou question (facultatif)';
+  input.placeholder = 'Lien du quiz, titre ou question (facultatif)';
   const body = el('div');
   let mini = false;
   bar.append(input,
@@ -162,7 +163,7 @@
     const line = (t, css) => body.append(el('div', t, css || 'margin:4px 0'));
     if (S.status) line(S.status, 'margin:4px 0;color:#bbb;font-size:12px');
 
-    if (S.query && S.pool.length && tokens(S.query).length >= 5) {
+    if (S.query && S.pool.length && !UUID.test(S.query) && tokens(S.query).length >= 5) {
       const qm = qMatches();
       if (!qm.length) line('Texte non trouve comme question dans les quiz analyses.', 'color:#ff9800');
       else {
@@ -209,6 +210,18 @@
 
   // ---------- recherche des quiz candidats (file d'attente) ----------
   const addQuery = async (text, typed) => {
+    const m = text.match(UUID);
+    if (m) {
+      S.status = 'Chargement du quiz...';
+      render();
+      if (!S.seenIds.has(m[0])) {
+        S.seenIds.add(m[0]);
+        S.pool.push(await getJSON(API + m[0]));
+      }
+      S.status = 'Quiz charge depuis le lien';
+      render();
+      return;
+    }
     S.status = 'Recherche "' + text.slice(0, 30) + '"...';
     render();
     const pages = S.total == null ? 1 : 3;
